@@ -4,8 +4,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QUrl, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QEvent, QUrl, Slot
+from PySide6.QtGui import QDesktopServices, QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -34,6 +34,9 @@ class LocalSeparatorTab(QWidget):
         self.config = config
         self.logger = logger
         self.worker: LocalSeparatorWorker | None = None
+        self._busy = False
+
+        self.setAcceptDrops(True)
 
         self._build_ui()
         self._set_busy(False)
@@ -45,6 +48,8 @@ class LocalSeparatorTab(QWidget):
 
         input_card = QFrame()
         input_card.setObjectName("panelCard")
+        input_card.setAcceptDrops(True)
+        input_card.installEventFilter(self)
         input_layout = QVBoxLayout(input_card)
         input_layout.setContentsMargins(18, 18, 18, 18)
         input_layout.setSpacing(12)
@@ -57,6 +62,8 @@ class LocalSeparatorTab(QWidget):
         file_row = QHBoxLayout()
         file_row.setSpacing(10)
         self.input_file_edit = QLineEdit()
+        self.input_file_edit.setAcceptDrops(True)
+        self.input_file_edit.installEventFilter(self)
         self.input_file_edit.setReadOnly(True)
         self.input_file_edit.setPlaceholderText("분리할 영상 파일을 선택하세요")
         self.input_file_edit.setMinimumHeight(46)
@@ -123,6 +130,8 @@ class LocalSeparatorTab(QWidget):
 
         log_card = QFrame()
         log_card.setObjectName("panelCard")
+        log_card.setAcceptDrops(True)
+        log_card.installEventFilter(self)
         log_layout = QVBoxLayout(log_card)
         log_layout.setContentsMargins(18, 18, 18, 18)
         log_layout.setSpacing(10)
@@ -142,6 +151,8 @@ class LocalSeparatorTab(QWidget):
         self.progress_bar.setVisible(False)
 
         self.log_edit = QTextEdit()
+        self.log_edit.setAcceptDrops(True)
+        self.log_edit.installEventFilter(self)
         self.log_edit.setReadOnly(True)
         self.log_edit.setMinimumHeight(260)
 
@@ -152,6 +163,66 @@ class LocalSeparatorTab(QWidget):
         root_layout.addWidget(input_card, 0)
         root_layout.addWidget(log_card, 1)
 
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._busy:
+            event.ignore()
+            return
+        if self._first_dropped_local_file(event.mimeData()) is None:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        if self._busy:
+            event.ignore()
+            return
+        path = self._first_dropped_local_file(event.mimeData())
+        if path is None:
+            event.ignore()
+            return
+        self._set_input_file(path)
+        event.acceptProposedAction()
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            if self._busy or self._first_dropped_local_file(event.mimeData()) is None:
+                event.ignore()
+                return False
+            event.acceptProposedAction()
+            return True
+        if event.type() == QEvent.Type.Drop:
+            if self._busy:
+                event.ignore()
+                return False
+            path = self._first_dropped_local_file(event.mimeData())
+            if path is None:
+                event.ignore()
+                return False
+            self._set_input_file(path)
+            event.acceptProposedAction()
+            return True
+        return super().eventFilter(watched, event)
+
+    def _first_dropped_local_file(self, mime_data) -> str | None:
+        if mime_data is None or not mime_data.hasUrls():
+            return None
+        for url in mime_data.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if path.is_file():
+                return str(path)
+        return None
+
+    def _set_input_file(self, path: str) -> None:
+        self.input_file_edit.setText(path)
+        if not self.output_dir_edit.text().strip():
+            self.output_dir_edit.setText(str(Path(path).parent))
+        self.status_label.setText("파일 선택됨")
+
     @Slot()
     def _choose_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -161,9 +232,7 @@ class LocalSeparatorTab(QWidget):
             "Media files (*.mp4 *.mov *.mkv *.webm *.avi *.m4v);;All files (*.*)",
         )
         if path:
-            self.input_file_edit.setText(path)
-            if not self.output_dir_edit.text().strip():
-                self.output_dir_edit.setText(str(Path(path).parent))
+            self._set_input_file(path)
 
     @Slot()
     def _choose_output_dir(self) -> None:
@@ -253,6 +322,7 @@ class LocalSeparatorTab(QWidget):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def _set_busy(self, busy: bool) -> None:
+        self._busy = busy
         for widget in (
             self.choose_file_btn,
             self.choose_output_btn,
@@ -266,4 +336,3 @@ class LocalSeparatorTab(QWidget):
         self.cancel_btn.setEnabled(busy)
         self.progress_bar.setVisible(busy)
         self.status_label.setText("작업 중" if busy else self.status_label.text())
-
