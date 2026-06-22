@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QTextEdit,
@@ -33,6 +34,7 @@ from core.config import AppConfig
 from core.playlist import is_youtube_playlist_url, playlist_folder_name
 from core.queue_manager import QueueManager
 from core.resume_policy import ResumePolicy
+from gui.local_separator_tab import LocalSeparatorTab
 from gui.workers import FormatProbeConfig, FormatProbeWorker, PlaylistProbeConfig, PlaylistProbeWorker
 
 
@@ -322,8 +324,21 @@ class MainWindow(QMainWindow):
         root_layout.addWidget(title_label)
         root_layout.addWidget(subtitle_label)
 
-        self._build_controls(root_layout)
-        self._build_queue_table(root_layout)
+        self.tabs = QTabWidget()
+        self.tabs.setObjectName("mainTabs")
+
+        download_tab = QWidget()
+        download_layout = QVBoxLayout(download_tab)
+        download_layout.setContentsMargins(0, 0, 0, 0)
+        download_layout.setSpacing(14)
+        self._build_controls(download_layout)
+        self._build_queue_table(download_layout)
+
+        self.local_separator_tab = LocalSeparatorTab(self.config, self.logger)
+        self.tabs.addTab(download_tab, "링크 다운로드")
+        self.tabs.addTab(self.local_separator_tab, "로컬 파일 분리")
+        root_layout.addWidget(self.tabs, 1)
+
         self._apply_theme()
 
         self.url_input.textChanged.connect(self._on_url_changed)
@@ -547,6 +562,24 @@ class MainWindow(QMainWindow):
                 color: #687580;
                 font-size: 12px;
             }
+            QTabWidget#mainTabs::pane {
+                border: none;
+                background: transparent;
+            }
+            QTabBar::tab {
+                background: #e8eef3;
+                color: #405262;
+                border: 1px solid #d5dee6;
+                border-radius: 10px;
+                padding: 10px 18px;
+                margin-right: 8px;
+                font-weight: 700;
+            }
+            QTabBar::tab:selected {
+                background: #0f766e;
+                color: #ffffff;
+                border-color: #0f766e;
+            }
             QFrame#panelCard {
                 background: #ffffff;
                 border: 1px solid #dce3ea;
@@ -567,6 +600,15 @@ class MainWindow(QMainWindow):
             QLineEdit#urlInput {
                 font-size: 15px;
                 padding: 0 18px;
+            }
+            QTextEdit {
+                background: #fbfcfd;
+                color: #152432;
+                border: 1px solid #dce3ea;
+                border-radius: 12px;
+                padding: 10px;
+                selection-background-color: #0f766e;
+                selection-color: #ffffff;
             }
             QPushButton {
                 border-radius: 12px;
