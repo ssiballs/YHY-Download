@@ -1,0 +1,13 @@
+.venv/
+build/
+dist/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.spec.bak
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+downloads/

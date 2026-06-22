@@ -1,0 +1,5 @@
+PySide6>=6.6.0
+yt-dlp>=2025.01.0
+curl_cffi>=0.14,<0.15
+brotli>=1.1.0
+pyinstaller>=6.0.0
