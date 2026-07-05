@@ -4,17 +4,60 @@ Python 3.10+ + PySide6 + yt-dlp 기반의 데스크톱 다운로드 매니저입
 
 ## 핵심 기능
 
-- YouTube 4K, Instagram/TikTok Shorts, MP3 오디오 추출 지원
-- YouTube 재생목록 일괄 가져오기 및 4K 큐 등록
-- asyncio 미사용, PySide6 `QThread + QObject` 기반의 백그라운드 처리
-- 6단계 상태 머신: `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Canceled`
-- 선택 작업 일시정지/재개/취소/삭제 제어
-- 선택 작업 상세 보기: 실패 원문, URL, 출력 폴더, 포맷, 진행률 확인
-- `download_archive`/`continuedl`/`retries` 기반 재개/복구 정책
-- 브라우저 쿠키/세션 공유: Chrome/Edge/Firefox `cookiesfrombrowser` 선택 지원
-- YouTube Mix/동적 재생목록은 `playlist_mix_max_items` 제한 적용
-- 병합 단계 CPU/IO 부하 완화를 위한 `ffmpeg -c:v copy -c:a copy`
+## ✨ Key Features (핵심 기능)
 
+### 📥 High-Quality Downloading (yt-dlp 기반 고화질 다운로드)
+- YouTube, Instagram, TikTok 등 yt-dlp가 지원하는 URL 다운로드 지원
+- 최대 4320p까지 고려한 고화질 영상 포맷 선택
+- MP4 영상 다운로드 및 MP3 오디오 추출 지원
+
+### 🔍 Auto Format Fetching (화질/오디오 포맷 자동 조회)
+- 입력한 URL의 사용 가능한 영상 화질과 오디오 품질을 미리 조회
+- 선택한 품질에 맞는 yt-dlp 포맷 셀렉터를 자동 생성
+- 포맷 오류 발생 시 안전한 기본 셀렉터로 재시도
+
+### 📑 Playlist Batch Processing (YouTube 재생목록 일괄 처리)
+- YouTube 재생목록 URL을 분석해 다운로드 목록 미리보기 제공
+- 전체 추가, 선택 추가, 범위 추가 지원
+- 삭제됨/비공개/URL 없음/중복 항목은 자동으로 구분
+- YouTube Mix 같은 동적 재생목록은 최대 항목 수 제한 적용
+- 재생목록 제목 기준으로 폴더를 나누어 저장
+
+### ⚙️ Download Queue Management (다운로드 큐 관리)
+- 여러 작업을 큐에 등록하고 동시 다운로드 개수 조절 가능
+- `Queued`, `Running`, `Paused`, `Completed`, `Failed`, `Canceled` 상태 관리
+- 선택 작업 일시정지, 재개, 취소, 삭제 지원
+- 진행률, 속도, 남은 시간, 실패 원인, 출력 폴더 등 상세 정보 확인 가능
+
+### 🛡️ Resume & Anti-Duplication (이어받기와 중복 방지)
+- `download_archive`, 완료 마커, 기록된 출력 파일을 활용해 중복 다운로드 방지
+- `.part` 임시 파일 기반 이어받기 지원
+- 오래된 임시 파일 자동 정리
+- 403/포맷 오류 등 일부 실패 상황에서 자동 복구 재시도
+
+### 🍪 Browser Cookies Support (브라우저 쿠키 및 cookies.txt 지원)
+- Chrome, Edge, Firefox 브라우저 쿠키 연동 지원
+- 직접 선택한 `cookies.txt` 파일 사용 가능
+- Instagram 접근 제한 오류 발생 시 로컬 cookies.txt를 자동 탐색해 재시도
+- 임시 쿠키 파일은 작업 후 자동 삭제
+
+### 🎬 ffmpeg Post-Processing (ffmpeg 기반 후처리)
+- 영상/오디오 병합 및 MP3 변환 지원
+- PowerPoint 삽입 호환성을 위한 H.264/AAC MP4 변환 처리
+- ffmpeg가 없을 경우 가능한 단일 파일 포맷으로 자동 fallback
+
+### ✂️ Local Media Splitting (로컬 미디어 파일 분리)
+- PC에 저장된 영상 파일에서 오디오만 추출
+- 무음 영상 파일 생성 지원
+- m4a, mp3, wav, flac 오디오 형식 지원
+- 드래그 앤 드롭, 작업 로그, 중지 기능 제공
+
+### 🖥️ Desktop GUI Application (데스크톱 앱 구성)
+- PySide6 기반 Windows 데스크톱 GUI
+- 백그라운드 작업은 `QThread` 기반으로 처리하여 UI 멈춤 최소화
+- 설정 파일은 `%USERPROFILE%\.yhy-download\config.json`에 저장
+- PyInstaller 기반 단일 실행 파일 빌드 지원
+- 
 ## 실행 방법
 
 ### 1) 의존성 설치
