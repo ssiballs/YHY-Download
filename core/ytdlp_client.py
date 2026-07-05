@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass
@@ -121,6 +122,137 @@ POWERPOINT_FFMPEG_ARGS = [
     "-movflags",
     "+faststart",
 ]
+INSTAGRAM_COOKIE_NAMES = {"sessionid", "csrftoken", "ds_user_id", "ig_did"}
+AUTO_COOKIE_FILE_ENV = ("YHY_INSTAGRAM_COOKIES_FILE", "YHY_COOKIES_FILE")
+AUTO_COOKIE_SEARCH_DIRS = ("Downloads", "Desktop", "Documents", "Videos")
+
+
+def is_instagram_url(url: str) -> bool:
+    """Return whether the URL points at Instagram."""
+    lowered = str(url or "").lower()
+    return "instagram.com/" in lowered or lowered.endswith("instagram.com")
+
+
+def is_instagram_access_error(exc: Exception | str) -> bool:
+    """Detect Instagram failures that can require a logged-in session."""
+    text = str(exc or "").lower()
+    return any(
+        marker in text
+        for marker in (
+            "this content isn't available to everyone",
+            "can't be seen by certain audiences",
+            "login required",
+            "login to view",
+            "instagram sent an empty media response",
+            "instagram api is not granting access",
+            "please wait a few minutes before you try again",
+            "checkpoint_required",
+        )
+    )
+
+
+def instagram_cookie_names_from_file(path: Path) -> set[str]:
+    """Read Netscape cookies.txt cookie names without exposing values."""
+    names: set[str] = set()
+    try:
+        with path.open("r", encoding="utf-8-sig", errors="ignore") as source:
+            for raw_line in source:
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split("\t")
+                if len(parts) >= 7:
+                    names.add(parts[5].strip())
+    except OSError:
+        return set()
+    return {name for name in names if name}
+
+
+def is_valid_instagram_cookie_file(path: Path) -> bool:
+    """Return whether a cookies.txt file contains a usable Instagram session."""
+    return path.is_file() and "sessionid" in instagram_cookie_names_from_file(path)
+
+
+def _iter_auto_cookie_candidates() -> list[Path]:
+    home = Path.home()
+    candidates: list[Path] = []
+
+    for env_name in AUTO_COOKIE_FILE_ENV:
+        raw = str(os.environ.get(env_name) or "").strip()
+        if raw:
+            candidates.append(Path(raw).expanduser())
+
+    search_roots = [home / name for name in AUTO_COOKIE_SEARCH_DIRS]
+    candidates.extend(root / "cookies.txt" for root in search_roots)
+
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        try:
+            for candidate in root.rglob("cookies.txt"):
+                candidates.append(candidate)
+                if len(candidates) >= 128:
+                    break
+        except OSError:
+            continue
+
+    unique: list[Path] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        try:
+            normalized = str(candidate.expanduser().resolve())
+        except OSError:
+            normalized = str(candidate.expanduser())
+        if normalized in seen:
+            continue
+        seen.add(normalized)
+        unique.append(Path(normalized))
+    return unique
+
+
+def auto_instagram_cookie_file() -> str | None:
+    """Find the newest usable Instagram cookies.txt from common user folders."""
+    usable: list[tuple[float, str]] = []
+    for candidate in _iter_auto_cookie_candidates():
+        try:
+            if not is_valid_instagram_cookie_file(candidate):
+                continue
+            usable.append((candidate.stat().st_mtime, str(candidate.resolve())))
+        except OSError:
+            continue
+    if not usable:
+        return None
+    usable.sort(reverse=True)
+    return usable[0][1]
+
+
+def create_temp_instagram_cookie_file(source: str | Path, temp_root: str | Path | None = None) -> str:
+    """Copy a source cookies.txt to an app-owned temporary file."""
+    source_path = Path(source).expanduser()
+    if not is_valid_instagram_cookie_file(source_path):
+        raise YtdlpClientError("No usable Instagram sessionid was found in cookies.txt.")
+
+    root = Path(temp_root).expanduser() if temp_root else Path(tempfile.gettempdir()) / "yhy-download-cookies"
+    root.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix="instagram-cookies-", suffix=".txt", dir=str(root))
+    os.close(fd)
+    temp_path = Path(temp_name)
+    try:
+        shutil.copyfile(source_path, temp_path)
+    except Exception:
+        delete_temp_instagram_cookie_file(temp_path)
+        raise
+    return str(temp_path.resolve())
+
+
+def delete_temp_instagram_cookie_file(path: str | Path | None) -> None:
+    """Delete an app-created temporary cookies.txt copy."""
+    if not path:
+        return
+    try:
+        Path(path).expanduser().unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Failed to delete temporary cookies file: %s", path)
 
 
 class PowerPointRecodePostProcessor(FFmpegPostProcessor if FFmpegPostProcessor is not None else object):
@@ -532,7 +664,10 @@ class YtdlpClient:
                 options["merge_output_format"] = "mp4"
 
         if extra:
-            options.update(extra)
+            extra_options = dict(extra)
+            if extra_options.get("cookiefile"):
+                options.pop("cookiesfrombrowser", None)
+            options.update(extra_options)
 
         post_hooks = options.get("post_hooks")
         options["post_hooks"] = [
@@ -598,6 +733,39 @@ class YtdlpClient:
             "requested format is not available" in text
             or "the downloaded file is empty" in text
         )
+
+    def _has_cookie_options(self, extra: Dict[str, Any] | None) -> bool:
+        extra_opts = dict(extra or {})
+        return bool(
+            self.cookies_from_browser
+            or extra_opts.get("cookiefile")
+            or extra_opts.get("cookiesfrombrowser")
+        )
+
+    def _should_retry_with_auto_instagram_cookies(
+        self,
+        url: str,
+        exc: Exception,
+        extra: Dict[str, Any] | None,
+    ) -> bool:
+        if self._cancel_requested or not is_instagram_url(url):
+            return False
+        if self._has_cookie_options(extra):
+            return False
+        return is_instagram_access_error(exc)
+
+    def _build_auto_instagram_cookie_retry_extra(
+        self,
+        extra: Dict[str, Any] | None,
+    ) -> tuple[Dict[str, Any] | None, str | None, str | None]:
+        source_file = auto_instagram_cookie_file()
+        if not source_file:
+            return None, None, None
+        temp_file = create_temp_instagram_cookie_file(source_file, self.temp_dir / "cookies")
+        retry_extra = dict(extra or {})
+        retry_extra["cookiefile"] = temp_file
+        retry_extra.setdefault("sleep_interval_requests", 2)
+        return retry_extra, source_file, temp_file
 
     def _safe_selector(self, *, extract_audio: bool) -> str:
         if extract_audio:
@@ -688,6 +856,68 @@ class YtdlpClient:
                 info={"url": url, "output_dir": output_dir, "reason": "canceled_by_user"},
             )
         except Exception as exc:  # pragma: no cover
+            auto_cookie_source: str | None = None
+            auto_cookie_temp: str | None = None
+
+            def finish_with_cookie_cleanup(result: DownloadResult) -> DownloadResult:
+                delete_temp_instagram_cookie_file(auto_cookie_temp)
+                return result
+
+            if self._should_retry_with_auto_instagram_cookies(url, exc, active_extra):
+                cookie_retry_extra, auto_cookie_source, auto_cookie_temp = self._build_auto_instagram_cookie_retry_extra(active_extra)
+                if cookie_retry_extra:
+                    logger.warning("Auto Instagram cookie retry after access failure for %s: %s", url, exc)
+                    active_extra = cookie_retry_extra
+                    cookie_retry_opts = self._build_options(
+                        output_dir=output_dir,
+                        format_mode=format_mode,
+                        extract_audio=extract_audio,
+                        audio_format=audio_format,
+                        extra=active_extra,
+                    )
+                    try:
+                        self._download_with_options(url, cookie_retry_opts)
+                        completed_files = self._completed_existing_files()
+                        if not completed_files:
+                            return finish_with_cookie_cleanup(
+                                DownloadResult(
+                                    success=False,
+                                    status="failed",
+                                    info={
+                                        "url": url,
+                                        "output_dir": output_dir,
+                                        "format_mode": format_mode,
+                                        "extract_audio": extract_audio,
+                                        "audio_format": audio_format,
+                                        "fallback_retry": True,
+                                        "auto_cookie_retry": True,
+                                        "auto_cookie_source": auto_cookie_source,
+                                        "auto_cookie_temp_deleted": bool(auto_cookie_temp),
+                                        "reason": "download_finished_without_output_file",
+                                    },
+                                )
+                            )
+                        return finish_with_cookie_cleanup(
+                            DownloadResult(
+                                success=True,
+                                status="completed",
+                                info={
+                                    "url": url,
+                                    "output_dir": output_dir,
+                                    "format_mode": format_mode,
+                                    "extract_audio": extract_audio,
+                                    "audio_format": audio_format,
+                                    "fallback_retry": True,
+                                    "auto_cookie_retry": True,
+                                    "auto_cookie_source": auto_cookie_source,
+                                    "auto_cookie_temp_deleted": bool(auto_cookie_temp),
+                                    "files": completed_files,
+                                },
+                            )
+                        )
+                    except Exception as cookie_retry_exc:
+                        exc = cookie_retry_exc
+
             if not self._cancel_requested and self._should_retry_with_fresh_request(exc):
                 logger.warning("Fresh retry after download failure for %s: %s", url, exc)
                 active_extra = self._build_fresh_retry_extra(active_extra)
@@ -702,9 +932,28 @@ class YtdlpClient:
                     self._download_with_options(url, retry_opts)
                     completed_files = self._completed_existing_files()
                     if not completed_files:
-                        return DownloadResult(
-                            success=False,
-                            status="failed",
+                        return finish_with_cookie_cleanup(
+                            DownloadResult(
+                                success=False,
+                                status="failed",
+                                info={
+                                    "url": url,
+                                    "output_dir": output_dir,
+                                    "format_mode": format_mode,
+                                    "extract_audio": extract_audio,
+                                    "audio_format": audio_format,
+                                    "fallback_retry": True,
+                                    "auto_cookie_retry": bool(auto_cookie_source),
+                                    "auto_cookie_source": auto_cookie_source,
+                                    "auto_cookie_temp_deleted": bool(auto_cookie_temp),
+                                    "reason": "download_finished_without_output_file",
+                                },
+                            )
+                        )
+                    return finish_with_cookie_cleanup(
+                        DownloadResult(
+                            success=True,
+                            status="completed",
                             info={
                                 "url": url,
                                 "output_dir": output_dir,
@@ -712,21 +961,12 @@ class YtdlpClient:
                                 "extract_audio": extract_audio,
                                 "audio_format": audio_format,
                                 "fallback_retry": True,
-                                "reason": "download_finished_without_output_file",
+                                "auto_cookie_retry": bool(auto_cookie_source),
+                                "auto_cookie_source": auto_cookie_source,
+                                "auto_cookie_temp_deleted": bool(auto_cookie_temp),
+                                "files": completed_files,
                             },
                         )
-                    return DownloadResult(
-                        success=True,
-                        status="completed",
-                        info={
-                            "url": url,
-                            "output_dir": output_dir,
-                            "format_mode": format_mode,
-                            "extract_audio": extract_audio,
-                            "audio_format": audio_format,
-                            "fallback_retry": True,
-                            "files": completed_files,
-                        },
                     )
                 except Exception as retry_exc:
                     exc = retry_exc
@@ -751,9 +991,29 @@ class YtdlpClient:
                         self._download_with_options(url, safe_opts)
                         completed_files = self._completed_existing_files()
                         if not completed_files:
-                            return DownloadResult(
-                                success=False,
-                                status="failed",
+                            return finish_with_cookie_cleanup(
+                                DownloadResult(
+                                    success=False,
+                                    status="failed",
+                                    info={
+                                        "url": url,
+                                        "output_dir": output_dir,
+                                        "format_mode": safe_format_mode,
+                                        "extract_audio": extract_audio,
+                                        "audio_format": audio_format,
+                                        "fallback_retry": True,
+                                        "fallback_from": format_mode,
+                                        "auto_cookie_retry": bool(auto_cookie_source),
+                                        "auto_cookie_source": auto_cookie_source,
+                                        "auto_cookie_temp_deleted": bool(auto_cookie_temp),
+                                        "reason": "download_finished_without_output_file",
+                                    },
+                                )
+                            )
+                        return finish_with_cookie_cleanup(
+                            DownloadResult(
+                                success=True,
+                                status="completed",
                                 info={
                                     "url": url,
                                     "output_dir": output_dir,
@@ -762,28 +1022,20 @@ class YtdlpClient:
                                     "audio_format": audio_format,
                                     "fallback_retry": True,
                                     "fallback_from": format_mode,
-                                    "reason": "download_finished_without_output_file",
+                                    "auto_cookie_retry": bool(auto_cookie_source),
+                                    "auto_cookie_source": auto_cookie_source,
+                                    "auto_cookie_temp_deleted": bool(auto_cookie_temp),
+                                    "files": completed_files,
                                 },
                             )
-                        return DownloadResult(
-                            success=True,
-                            status="completed",
-                            info={
-                                "url": url,
-                                "output_dir": output_dir,
-                                "format_mode": safe_format_mode,
-                                "extract_audio": extract_audio,
-                                "audio_format": audio_format,
-                                "fallback_retry": True,
-                                "fallback_from": format_mode,
-                                "files": completed_files,
-                            },
                         )
                     except Exception as safe_retry_exc:
                         exc = safe_retry_exc
             logger.exception("Download failed: %s", url)
-            return DownloadResult(
-                success=False,
-                status="failed",
-                info={"url": url, "output_dir": output_dir, "reason": str(exc)},
+            return finish_with_cookie_cleanup(
+                DownloadResult(
+                    success=False,
+                    status="failed",
+                    info={"url": url, "output_dir": output_dir, "reason": str(exc)},
+                )
             )

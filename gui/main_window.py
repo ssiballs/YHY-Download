@@ -37,6 +37,12 @@ from core.resume_policy import ResumePolicy
 from gui.local_separator_tab import LocalSeparatorTab
 from gui.workers import FormatProbeConfig, FormatProbeWorker, PlaylistProbeConfig, PlaylistProbeWorker
 
+COOKIE_EXPORT_GUIDE_URL = (
+    "https://chromewebstore.google.com/detail/get-cookiestxt-locally/"
+    "cclelndahbckbenkjhflpdbgdldlbecc"
+)
+INSTAGRAM_COOKIE_NAMES = {"sessionid", "csrftoken", "ds_user_id", "ig_did"}
+
 
 class PlaylistPreviewDialog(QDialog):
     """재생목록 추가 범위와 개별 영상을 선택하는 미리보기 창."""
@@ -394,6 +400,34 @@ class MainWindow(QMainWindow):
         output_row.addWidget(self.choose_folder_btn, 0)
         output_row.addWidget(self.cookie_combo, 0)
 
+        cookie_file_row = QHBoxLayout()
+        cookie_file_row.setSpacing(10)
+        self.cookie_file_input = QLineEdit()
+        self.cookie_file_input.setReadOnly(True)
+        self.cookie_file_input.setPlaceholderText("cookies.txt")
+        self.cookie_file_input.setMinimumHeight(42)
+        self.cookie_file_input.textChanged.connect(self._update_cookie_file_status)
+
+        self.choose_cookie_file_btn = QPushButton("cookies.txt")
+        self.choose_cookie_file_btn.setObjectName("ghostButton")
+        self.choose_cookie_file_btn.clicked.connect(self._on_browse_cookie_file)
+
+        self.clear_cookie_file_btn = QPushButton("clear")
+        self.clear_cookie_file_btn.setObjectName("ghostButton")
+        self.clear_cookie_file_btn.clicked.connect(self._on_clear_cookie_file)
+
+        self.cookie_help_btn = QPushButton("guide")
+        self.cookie_help_btn.setObjectName("ghostButton")
+        self.cookie_help_btn.clicked.connect(self._on_open_cookie_guide)
+
+        cookie_file_row.addWidget(self.cookie_file_input, 1)
+        cookie_file_row.addWidget(self.choose_cookie_file_btn, 0)
+        cookie_file_row.addWidget(self.clear_cookie_file_btn, 0)
+        cookie_file_row.addWidget(self.cookie_help_btn, 0)
+
+        self.cookie_file_status_label = QLabel("cookies.txt not selected")
+        self.cookie_file_status_label.setObjectName("hintLabel")
+
         self.refresh_quality_btn = QPushButton("품질 조회")
         self.refresh_quality_btn.setObjectName("ghostButton")
         self.refresh_quality_btn.clicked.connect(self._on_refresh_quality)
@@ -417,6 +451,9 @@ class MainWindow(QMainWindow):
             self.quality_combo,
             self.choose_folder_btn,
             self.cookie_combo,
+            self.choose_cookie_file_btn,
+            self.clear_cookie_file_btn,
+            self.cookie_help_btn,
             self.refresh_quality_btn,
             self.import_playlist_btn,
             self.add_btn,
@@ -437,6 +474,8 @@ class MainWindow(QMainWindow):
         control_layout.addWidget(control_title)
         control_layout.addWidget(self.url_input)
         control_layout.addLayout(output_row)
+        control_layout.addLayout(cookie_file_row)
+        control_layout.addWidget(self.cookie_file_status_label)
         control_layout.addLayout(option_row)
         control_layout.addWidget(self.quality_hint_label)
         root_layout.addWidget(control_card)
@@ -779,6 +818,121 @@ class MainWindow(QMainWindow):
             return tuple(str(part) for part in value if str(part).strip())
         return None
 
+    def _selected_cookies_file(self) -> str | None:
+        raw = self.cookie_file_input.text().strip()
+        if not raw:
+            return None
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            return None
+        return str(path.resolve())
+
+    def _selected_cookie_options(self, url: str | None = None) -> tuple[tuple[str, ...] | None, str | None]:
+        cookies_file = self._selected_cookies_file()
+        if cookies_file:
+            if url and self._is_instagram_url(url):
+                names = self._cookie_names_from_file(Path(cookies_file))
+                if "sessionid" not in names:
+                    return self._selected_cookies_from_browser(), None
+            return None, cookies_file
+        return self._selected_cookies_from_browser(), None
+
+    def _with_cookie_file_option(self, extra_ydl_opts: Dict[str, Any], cookies_file: str | None) -> Dict[str, Any]:
+        options = dict(extra_ydl_opts)
+        if cookies_file:
+            options["cookiefile"] = cookies_file
+            options.setdefault("sleep_interval_requests", 2)
+        return options
+
+    def _is_instagram_url(self, url: str) -> bool:
+        lowered = str(url or "").lower()
+        return "instagram.com/" in lowered or lowered.endswith("instagram.com")
+
+    def _cookie_names_from_file(self, path: Path) -> set[str]:
+        names: set[str] = set()
+        try:
+            with path.open("r", encoding="utf-8-sig", errors="ignore") as source:
+                for raw_line in source:
+                    line = raw_line.strip()
+                    if not line or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    if len(parts) >= 7:
+                        names.add(parts[5].strip())
+        except OSError:
+            return set()
+        return {name for name in names if name}
+
+    def _cookie_file_age_days(self, path: Path) -> int | None:
+        try:
+            age_seconds = max(0.0, time.time() - path.stat().st_mtime)
+        except OSError:
+            return None
+        return int(age_seconds // 86400)
+
+    def _cookie_file_status_message(self, raw_path: str) -> str:
+        raw = str(raw_path or "").strip()
+        if not raw:
+            return "cookies.txt not selected"
+
+        path = Path(raw).expanduser()
+        if not path.is_file():
+            return "cookies.txt not found"
+
+        names = self._cookie_names_from_file(path)
+        missing = sorted(INSTAGRAM_COOKIE_NAMES - names)
+        age_days = self._cookie_file_age_days(path)
+        age_text = "" if age_days is None else f" / {age_days}d old"
+        if "sessionid" not in names:
+            return f"cookies.txt selected, but Instagram sessionid is missing; ignored for Instagram{age_text}"
+        if missing:
+            return f"cookies.txt selected / missing: {', '.join(missing)}{age_text}"
+        stale_text = " / refresh recommended" if age_days is not None and age_days >= 30 else ""
+        return f"cookies.txt ready for Instagram{age_text}{stale_text}"
+
+    @Slot(str)
+    def _update_cookie_file_status(self, raw_path: str = "") -> None:
+        if hasattr(self, "cookie_file_status_label"):
+            self.cookie_file_status_label.setText(self._cookie_file_status_message(raw_path))
+
+    def _validate_cookie_file_for_url(self, url: str) -> bool:
+        raw = self.cookie_file_input.text().strip()
+        if not raw:
+            return True
+
+        self._update_cookie_file_status(raw)
+        return True
+
+    def _friendly_download_error(self, message: str) -> str:
+        lowered = str(message or "").lower()
+        if "failed to decrypt with dpapi" in lowered:
+            return (
+                "Chrome/Edge 쿠키를 Windows DPAPI/App-Bound Encryption 때문에 읽지 못했습니다.\n"
+                "Chrome 쿠키 대신 cookies.txt 파일을 선택하거나 Firefox 쿠키를 사용하세요.\n\n"
+                f"원문 오류:\n{message}"
+            )
+        if "could not copy chrome cookie database" in lowered:
+            return (
+                "브라우저 쿠키 DB가 잠겨 있어 복사하지 못했습니다.\n"
+                "Chrome/Edge를 완전히 종료하거나 cookies.txt 파일 방식을 사용하세요.\n\n"
+                f"원문 오류:\n{message}"
+            )
+        if "this content isn't available to everyone" in lowered or "can't be seen by certain audiences" in lowered:
+            return (
+                "이 Instagram 게시물은 일부 계정/대상에게만 공개되어 쿠키 없는 다운로드가 막혔습니다.\n"
+                "앱이 로그인 sessionid가 포함된 cookies.txt를 자동으로 찾아 재시도합니다.\n"
+                "계속 실패하면 PC에 유효한 Instagram cookies.txt가 없거나 세션이 만료된 상태입니다.\n\n"
+                f"원문 오류:\n{message}"
+            )
+        if "instagram sent an empty media response" in lowered or "instagram api is not granting access" in lowered:
+            return (
+                "Instagram이 로그인 없는 요청을 차단했거나 yt-dlp가 사이트 변경을 따라가지 못했습니다.\n"
+                "먼저 yt-dlp를 최신 버전으로 업데이트한 뒤 쿠키 없이 다시 시도하세요.\n"
+                "비공개/로그인 제한/요청 제한 링크라면 앱이 sessionid가 포함된 cookies.txt를 자동으로 찾아 재시도합니다.\n\n"
+                f"원문 오류:\n{message}"
+            )
+        return message
+
     def _can_refresh_quality(self, url: str | None = None) -> bool:
         target_url = self.url_input.text().strip() if url is None else str(url or "").strip()
         return bool(target_url) and not is_youtube_playlist_url(target_url)
@@ -821,9 +975,11 @@ class MainWindow(QMainWindow):
         self.import_playlist_btn.setEnabled(False)
         self.import_playlist_btn.setText("가져오는 중...")
 
+        cookies_from_browser, cookies_file = self._selected_cookie_options(url)
         probe_cfg = PlaylistProbeConfig(
             url=url,
-            cookies_from_browser=self._selected_cookies_from_browser(),
+            cookies_from_browser=cookies_from_browser,
+            cookies_file=cookies_file,
             max_dynamic_items=self.config.policy.playlist_mix_max_items,
         )
         self._playlist_probe_worker = PlaylistProbeWorker(probe_cfg, self)
@@ -877,7 +1033,8 @@ class MainWindow(QMainWindow):
         output_dir.mkdir(parents=True, exist_ok=True)
 
         extract_audio, format_mode, audio_format, extra_ydl_opts = self._selected_download_options()
-        cookies = self._selected_cookies_from_browser()
+        cookies, cookies_file = self._selected_cookie_options()
+        extra_ydl_opts = self._with_cookie_file_option(extra_ydl_opts, cookies_file)
 
         added = 0
         skipped = 0
@@ -965,6 +1122,8 @@ class MainWindow(QMainWindow):
         if not url:
             QMessageBox.information(self, "알림", "URL을 먼저 입력하세요.")
             return
+        if not self._validate_cookie_file_for_url(url):
+            return
 
         if is_youtube_playlist_url(url):
             self._quality_cache = {"video": [], "audio": []}
@@ -985,9 +1144,11 @@ class MainWindow(QMainWindow):
         self.refresh_quality_btn.setText("조회 중...")
         self.quality_hint_label.setText("품질 목록을 조회하는 중입니다.")
 
+        cookies_from_browser, cookies_file = self._selected_cookie_options(url)
         probe_cfg = FormatProbeConfig(
             url=url,
-            cookies_from_browser=self._selected_cookies_from_browser(),
+            cookies_from_browser=cookies_from_browser,
+            cookies_file=cookies_file,
             impersonate=None,
         )
 
@@ -1117,8 +1278,12 @@ class MainWindow(QMainWindow):
         url = self.url_input.text().strip()
         if not url:
             return
+        if not self._validate_cookie_file_for_url(url):
+            return
 
         extract_audio, format_mode, audio_format, extra_ydl_opts = self._selected_download_options()
+        cookies, cookies_file = self._selected_cookie_options(url)
+        extra_ydl_opts = self._with_cookie_file_option(extra_ydl_opts, cookies_file)
         output_dir = self._selected_output_dir()
         force_download = False
 
@@ -1158,7 +1323,7 @@ class MainWindow(QMainWindow):
             retries=self.config.policy.retries,
             continue_download=self.config.policy.continue_download,
             use_ffmpeg_copy_merge=self.config.policy.enable_ffmpeg_copy_merge,
-            cookies_from_browser=self._selected_cookies_from_browser(),
+            cookies_from_browser=cookies,
             extra_ydl_opts=extra_ydl_opts,
             force_download=force_download,
         )
@@ -1603,7 +1768,8 @@ class MainWindow(QMainWindow):
         if self.logger is not None:
             self.logger.warning("Download failed for %s: %s", url or task_id, msg)
 
-        details = msg if not url else f"{url}\n\n{msg}"
+        friendly_msg = self._friendly_download_error(msg)
+        details = friendly_msg if not url else f"{url}\n\n{friendly_msg}"
         QMessageBox.warning(self, "다운로드 실패", details)
 
     def _task_id_from_row(self, row: int) -> str:
@@ -1680,6 +1846,10 @@ class MainWindow(QMainWindow):
             cookies_text = ", ".join(str(item) for item in cookies) or "-"
         else:
             cookies_text = "-"
+        extra_ydl_opts = getattr(task, "extra_ydl_opts", {}) or {}
+        cookies_file_text = "-"
+        if isinstance(extra_ydl_opts, dict):
+            cookies_file_text = self._format_detail_value(extra_ydl_opts.get("cookiefile"))
 
         lines = [
             "[작업]",
@@ -1698,6 +1868,7 @@ class MainWindow(QMainWindow):
             f"ffmpeg 경로: {self._format_detail_value(getattr(task, 'ffmpeg_path', None))}",
             f"archive 경로: {self._format_detail_value(getattr(task, 'archive_path', None))}",
             f"브라우저 쿠키: {cookies_text}",
+            f"cookies.txt: {cookies_file_text}",
             "",
             "[진행률]",
             f"상태값: {self._format_detail_value(progress.get('status'))}",
@@ -1778,6 +1949,32 @@ class MainWindow(QMainWindow):
         self.output_dir_input.setText(self.config.default_output_dir)
         self.queue.default_output_dir = path
         self._persist_config()
+
+    @Slot()
+    def _on_browse_cookie_file(self) -> None:
+        current_dir = str(Path(self._selected_output_dir()).expanduser())
+        selected, _ = QFileDialog.getOpenFileName(
+            self,
+            "Select cookies.txt",
+            current_dir,
+            "Cookie files (*.txt);;All files (*)",
+        )
+        if not selected:
+            return
+
+        path = Path(selected).expanduser()
+        if not path.is_file():
+            QMessageBox.warning(self, "cookies.txt", "Selected cookie file was not found.")
+            return
+        self.cookie_file_input.setText(str(path.resolve()))
+
+    @Slot()
+    def _on_clear_cookie_file(self) -> None:
+        self.cookie_file_input.clear()
+
+    @Slot()
+    def _on_open_cookie_guide(self) -> None:
+        QDesktopServices.openUrl(QUrl(COOKIE_EXPORT_GUIDE_URL))
 
     @Slot()
     def _on_open_output_folder(self) -> None:

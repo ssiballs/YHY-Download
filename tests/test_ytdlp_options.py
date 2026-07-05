@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from core.config import DEFAULT_VIDEO_FORMAT
-from core.ytdlp_client import POWERPOINT_FALLBACK_VIDEO_FORMAT, POWERPOINT_FFMPEG_ARGS, YtdlpClient
+from core.ytdlp_client import (
+    POWERPOINT_FALLBACK_VIDEO_FORMAT,
+    POWERPOINT_FFMPEG_ARGS,
+    YtdlpClient,
+    auto_instagram_cookie_file,
+)
 
 
 class YtdlpOptionTests(unittest.TestCase):
@@ -58,6 +64,27 @@ class YtdlpOptionTests(unittest.TestCase):
 
             self.assertEqual(opts["format"], POWERPOINT_FALLBACK_VIDEO_FORMAT)
             self.assertNotIn("postprocessors", opts)
+
+    def test_cookie_file_overrides_browser_cookie_option(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cookies_file = root / "cookies.txt"
+            cookies_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            client = YtdlpClient(
+                workspace=str(root / "workspace"),
+                cookies_from_browser=("chrome",),
+            )
+
+            opts = client._build_options(
+                output_dir=str(root / "downloads"),
+                format_mode=DEFAULT_VIDEO_FORMAT,
+                extract_audio=False,
+                audio_format="mp3",
+                extra={"cookiefile": str(cookies_file)},
+            )
+
+            self.assertEqual(opts["cookiefile"], str(cookies_file))
+            self.assertNotIn("cookiesfrombrowser", opts)
 
     def test_default_video_format_prefers_powerpoint_compatible_codecs(self) -> None:
         self.assertIn("[ext=mp4][vcodec^=avc1]", DEFAULT_VIDEO_FORMAT)
@@ -185,6 +212,93 @@ class YtdlpOptionTests(unittest.TestCase):
             self.assertFalse(result.success)
             self.assertEqual(result.status, "failed")
             self.assertEqual(result.info["reason"], "download_finished_without_output_file")
+
+    def test_auto_instagram_cookie_file_picks_newest_valid_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            downloads = root / "Downloads"
+            videos = root / "Videos" / "nested"
+            downloads.mkdir(parents=True)
+            videos.mkdir(parents=True)
+            older = downloads / "cookies.txt"
+            newer = videos / "cookies.txt"
+            invalid = root / "Documents" / "cookies.txt"
+            invalid.parent.mkdir(parents=True)
+
+            older.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tolder-session\n",
+                encoding="utf-8",
+            )
+            newer.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tnewer-session\n",
+                encoding="utf-8",
+            )
+            invalid.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tcsrftoken\tcsrf\n",
+                encoding="utf-8",
+            )
+            os.utime(older, (100, 100))
+            os.utime(newer, (200, 200))
+            os.utime(invalid, (300, 300))
+
+            with patch("core.ytdlp_client.Path.home", return_value=root), patch.dict(
+                os.environ,
+                {"YHY_INSTAGRAM_COOKIES_FILE": "", "YHY_COOKIES_FILE": ""},
+            ):
+                self.assertEqual(auto_instagram_cookie_file(), str(newer.resolve()))
+
+    def test_instagram_access_error_retries_with_auto_cookie_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cookies_file = root / "Downloads" / "cookies.txt"
+            cookies_file.parent.mkdir(parents=True)
+            cookies_file.write_text(
+                "# Netscape HTTP Cookie File\n"
+                ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tauto-session\n",
+                encoding="utf-8",
+            )
+            client = YtdlpClient(workspace=str(root / "workspace"))
+            calls: list[dict] = []
+            temp_cookie_paths: list[str] = []
+
+            def fake_download(_url: str, opts: dict) -> None:
+                calls.append(dict(opts))
+                if len(calls) == 1:
+                    raise RuntimeError(
+                        "ERROR: [Instagram] abc: This content isn't available to everyone: "
+                        "It can't be seen by certain audiences."
+                    )
+                temp_cookie_paths.append(str(opts["cookiefile"]))
+                self.assertNotEqual(opts["cookiefile"], str(cookies_file.resolve()))
+                self.assertTrue(Path(opts["cookiefile"]).is_file())
+                output = root / "downloads" / "video.mp4"
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes(b"ok")
+                client._remember_completed_file(str(output))
+
+            with patch("core.ytdlp_client.Path.home", return_value=root), patch.dict(
+                os.environ,
+                {"YHY_INSTAGRAM_COOKIES_FILE": "", "YHY_COOKIES_FILE": ""},
+            ), patch.object(client, "_download_with_options", side_effect=fake_download):
+                result = client.download(
+                    "https://www.instagram.com/reel/abc/",
+                    output_dir=str(root / "downloads"),
+                    format_mode=DEFAULT_VIDEO_FORMAT,
+                    extract_audio=False,
+                    audio_format="mp3",
+                )
+
+            self.assertTrue(result.success)
+            self.assertEqual(len(calls), 2)
+            self.assertNotIn("cookiefile", calls[0])
+            self.assertFalse(Path(temp_cookie_paths[0]).exists())
+            self.assertTrue(cookies_file.exists())
+            self.assertTrue(result.info["auto_cookie_retry"])
+            self.assertEqual(result.info["auto_cookie_source"], str(cookies_file.resolve()))
+            self.assertTrue(result.info["auto_cookie_temp_deleted"])
 
 
 if __name__ == "__main__":

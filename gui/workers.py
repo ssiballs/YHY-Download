@@ -13,6 +13,10 @@ from core.ytdlp_client import (
     YtdlpClient,
     YtdlpClientError,
     YtdlpDownloadCanceled,
+    auto_instagram_cookie_file,
+    create_temp_instagram_cookie_file,
+    delete_temp_instagram_cookie_file,
+    is_instagram_access_error,
 )
 
 try:
@@ -269,6 +273,7 @@ def _pick_audio_formats(formats: Iterable[Dict[str, Any]]) -> list[Dict[str, Any
 class FormatProbeConfig:
     url: str
     cookies_from_browser: tuple[str, ...] | list[str] | None = None
+    cookies_file: str | None = None
     impersonate: str | None = None
 
 
@@ -287,22 +292,41 @@ class FormatProbeWorker(QThread):
             return
 
         try:
-            ydl_opts: Dict[str, Any] = {
-                "quiet": True,
-                "noprogress": True,
-                "skip_download": True,
-                "extract_flat": False,
-                "noplaylist": True,
-                "socket_timeout": 10,
-                "extractor_retries": 1,
-            }
-            if self._config.cookies_from_browser:
-                ydl_opts["cookiesfrombrowser"] = list(self._config.cookies_from_browser)
-            if self._config.impersonate:
-                ydl_opts["impersonate"] = self._config.impersonate
+            def build_opts(cookies_file: str | None = None) -> Dict[str, Any]:
+                ydl_opts: Dict[str, Any] = {
+                    "quiet": True,
+                    "noprogress": True,
+                    "skip_download": True,
+                    "extract_flat": False,
+                    "noplaylist": True,
+                    "socket_timeout": 10,
+                    "extractor_retries": 1,
+                }
+                if cookies_file or self._config.cookies_file:
+                    ydl_opts["cookiefile"] = cookies_file or self._config.cookies_file
+                elif self._config.cookies_from_browser:
+                    ydl_opts["cookiesfrombrowser"] = list(self._config.cookies_from_browser)
+                if self._config.impersonate:
+                    ydl_opts["impersonate"] = self._config.impersonate
+                return ydl_opts
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(self._config.url, download=False)
+            def extract_info(cookies_file: str | None = None) -> Any:
+                with yt_dlp.YoutubeDL(build_opts(cookies_file)) as ydl:
+                    return ydl.extract_info(self._config.url, download=False)
+
+            try:
+                info = extract_info()
+            except Exception as exc:
+                if self._config.cookies_file or self._config.cookies_from_browser or not is_instagram_access_error(exc):
+                    raise
+                source_cookie_file = auto_instagram_cookie_file()
+                if not source_cookie_file:
+                    raise
+                temp_cookie_file = create_temp_instagram_cookie_file(source_cookie_file)
+                try:
+                    info = extract_info(temp_cookie_file)
+                finally:
+                    delete_temp_instagram_cookie_file(temp_cookie_file)
 
             if self.isInterruptionRequested():
                 return
@@ -337,6 +361,7 @@ class FormatProbeWorker(QThread):
 class PlaylistProbeConfig:
     url: str
     cookies_from_browser: tuple[str, ...] | list[str] | None = None
+    cookies_file: str | None = None
     max_dynamic_items: int = 50
     impersonate: str | None = None
 
@@ -356,24 +381,43 @@ class PlaylistProbeWorker(QThread):
             return
 
         try:
-            ydl_opts: Dict[str, Any] = {
-                "quiet": True,
-                "noprogress": True,
-                "skip_download": True,
-                "extract_flat": True,
-                "ignoreerrors": True,
-                "socket_timeout": 10,
-                "extractor_retries": 1,
-            }
-            if is_dynamic_playlist_url(self._config.url):
-                ydl_opts["playlistend"] = max(1, int(self._config.max_dynamic_items))
-            if self._config.cookies_from_browser:
-                ydl_opts["cookiesfrombrowser"] = list(self._config.cookies_from_browser)
-            if self._config.impersonate:
-                ydl_opts["impersonate"] = self._config.impersonate
+            def build_opts(cookies_file: str | None = None) -> Dict[str, Any]:
+                ydl_opts: Dict[str, Any] = {
+                    "quiet": True,
+                    "noprogress": True,
+                    "skip_download": True,
+                    "extract_flat": True,
+                    "ignoreerrors": True,
+                    "socket_timeout": 10,
+                    "extractor_retries": 1,
+                }
+                if is_dynamic_playlist_url(self._config.url):
+                    ydl_opts["playlistend"] = max(1, int(self._config.max_dynamic_items))
+                if cookies_file or self._config.cookies_file:
+                    ydl_opts["cookiefile"] = cookies_file or self._config.cookies_file
+                elif self._config.cookies_from_browser:
+                    ydl_opts["cookiesfrombrowser"] = list(self._config.cookies_from_browser)
+                if self._config.impersonate:
+                    ydl_opts["impersonate"] = self._config.impersonate
+                return ydl_opts
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(self._config.url, download=False)
+            def extract_info(cookies_file: str | None = None) -> Any:
+                with yt_dlp.YoutubeDL(build_opts(cookies_file)) as ydl:
+                    return ydl.extract_info(self._config.url, download=False)
+
+            try:
+                info = extract_info()
+            except Exception as exc:
+                if self._config.cookies_file or self._config.cookies_from_browser or not is_instagram_access_error(exc):
+                    raise
+                source_cookie_file = auto_instagram_cookie_file()
+                if not source_cookie_file:
+                    raise
+                temp_cookie_file = create_temp_instagram_cookie_file(source_cookie_file)
+                try:
+                    info = extract_info(temp_cookie_file)
+                finally:
+                    delete_temp_instagram_cookie_file(temp_cookie_file)
 
             if self.isInterruptionRequested():
                 return

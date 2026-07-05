@@ -41,6 +41,114 @@ class MainWindowSmokeTests(unittest.TestCase):
                 self.assertGreaterEqual(window.cookie_combo.count(), 4)
                 window.cookie_combo.setCurrentIndex(1)
                 self.assertEqual(window._selected_cookies_from_browser(), ("chrome",))
+                self.assertEqual(window.cookie_file_input.placeholderText(), "cookies.txt")
+                self.assertIsNone(window._selected_cookies_file())
+                self.assertEqual(window.cookie_file_status_label.text(), "cookies.txt not selected")
+            finally:
+                window.close()
+
+    def test_cookie_file_is_used_instead_of_browser_cookie_for_new_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = AppConfig(
+                workspace=str(root / "workspace"),
+                default_output_dir=str(root / "downloads"),
+            )
+            config.resolve_paths()
+            policy = ResumePolicy(
+                archive_path=config.archive.path(config.workspace),
+                temp_root=str(Path(config.workspace) / "temp"),
+            )
+
+            window = MainWindow(config=config, logger=None, resume_policy=policy)
+            try:
+                window.queue._schedule = lambda: None  # type: ignore[method-assign]
+                cookies_file = root / "cookies.txt"
+                cookies_file.write_text(
+                    "\n".join(
+                        [
+                            "# Netscape HTTP Cookie File",
+                            ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tsessionid\tfake-session",
+                            ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tcsrftoken\tfake-csrf",
+                            ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tds_user_id\t123",
+                            ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tig_did\tfake-did",
+                        ]
+                    ),
+                    encoding="utf-8",
+                )
+                window.cookie_combo.setCurrentIndex(1)
+                window.cookie_file_input.setText(str(cookies_file))
+                window.url_input.setText("https://www.instagram.com/reel/test/")
+
+                window._on_add_task()
+
+                tasks = window.queue.list_tasks()
+                self.assertEqual(len(tasks), 1)
+                self.assertIsNone(tasks[0].cookies_from_browser)
+                self.assertEqual(tasks[0].extra_ydl_opts["cookiefile"], str(cookies_file.resolve()))
+                self.assertEqual(tasks[0].extra_ydl_opts["sleep_interval_requests"], 2)
+            finally:
+                window.close()
+
+    def test_instagram_cookie_file_without_sessionid_is_ignored_for_new_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = AppConfig(
+                workspace=str(root / "workspace"),
+                default_output_dir=str(root / "downloads"),
+            )
+            config.resolve_paths()
+            policy = ResumePolicy(
+                archive_path=config.archive.path(config.workspace),
+                temp_root=str(Path(config.workspace) / "temp"),
+            )
+
+            window = MainWindow(config=config, logger=None, resume_policy=policy)
+            try:
+                window.queue._schedule = lambda: None  # type: ignore[method-assign]
+                cookies_file = root / "cookies.txt"
+                cookies_file.write_text(
+                    "# Netscape HTTP Cookie File\n"
+                    ".instagram.com\tTRUE\t/\tTRUE\t2147483647\tcsrftoken\tfake-csrf\n",
+                    encoding="utf-8",
+                )
+                window.cookie_file_input.setText(str(cookies_file))
+                window.url_input.setText("https://www.instagram.com/reel/test/")
+
+                with patch("gui.main_window.QMessageBox.warning") as warning:
+                    window._on_add_task()
+
+                warning.assert_not_called()
+                tasks = window.queue.list_tasks()
+                self.assertEqual(len(tasks), 1)
+                self.assertIsNone(tasks[0].cookies_from_browser)
+                self.assertNotIn("cookiefile", tasks[0].extra_ydl_opts)
+                self.assertIn("sessionid is missing", window.cookie_file_status_label.text())
+            finally:
+                window.close()
+
+    def test_instagram_audience_restriction_error_mentions_cookie_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = AppConfig(
+                workspace=str(root / "workspace"),
+                default_output_dir=str(root / "downloads"),
+            )
+            config.resolve_paths()
+            policy = ResumePolicy(
+                archive_path=config.archive.path(config.workspace),
+                temp_root=str(Path(config.workspace) / "temp"),
+            )
+
+            window = MainWindow(config=config, logger=None, resume_policy=policy)
+            try:
+                message = window._friendly_download_error(
+                    "ERROR: [Instagram] DYR0UZ0BAyx: This content isn't available to everyone: "
+                    "It can't be seen by certain audiences."
+                )
+
+                self.assertIn("쿠키 없는 다운로드가 막혔습니다", message)
+                self.assertIn("자동으로 찾아 재시도", message)
             finally:
                 window.close()
 
